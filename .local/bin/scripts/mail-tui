@@ -7,7 +7,7 @@ accounts=$(awk '/^\[/{gsub(/[\[\]]/,""); print}' "$HOME/.config/aerc/accounts.co
 if [ -n "$1" ]; then
 	account=$1
 else
-	account=$(printf '%s\n' "$accounts" | dmenu -c -i -p 'Mail account') || exit 0
+	account=$(printf '%s\n' "$accounts" | dmenu -f -i -h 14 -c -l 14 -bw 5 -p 'Mail account') || exit 0
 fi
 
 exec st -e aerc -a "$account"
