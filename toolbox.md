@@ -35,6 +35,8 @@ Notes for the scripts and shell functions that are not obvious.
 ## mail
 
 - `mail-draft [account] [id]`: pick a saved draft, edit it in `$EDITOR`, send it.
+- `mail-tui [account]`: centered dmenu picks the account, then opens it in aerc.
+- Win+e: the same picker.
 
 ## music
 
