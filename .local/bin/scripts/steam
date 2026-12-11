@@ -1,11 +1,18 @@
 #!/bin/sh
 
-APPHOME=$XDG_STATE_HOME/FakeSteamHOME
+# Steam with XDG base-dir compliance: legacy dotfiles (~/.steam, ~/.steampath,
+# ~/.steampid, ~/.pki, ~/.pulse-cookie) are kept inside a fake HOME under
+# XDG_STATE_HOME instead of littering the real $HOME. Real data stays in
+# ~/.local/share/Steam.
+APPHOME=${XDG_STATE_HOME:-$HOME/.local/state}/FakeSteamHOME
 APPEXEC=/usr/bin/steam
-mkdir -p $APPHOME
 
-if [ $@ ]; then
-	HOME="$APPHOME" "$APPEXEC" "$@"
-else
-	HOME="$APPHOME" "$APPEXEC" -nochatui -nofriendsui -silent
-fi
+# The 2026 steamrt3 client resolves some paths as $HOME/.local/share/Steam,
+# so the real data dir must be reachable from the fake home too, otherwise
+# steamwebhelper's crash reporting fails (Assert: CefCrashReportingEnabled).
+mkdir -p "$APPHOME/.local/share"
+[ -e "$APPHOME/.local/share/Steam" ] || ln -s "$HOME/.local/share/Steam" "$APPHOME/.local/share/Steam"
+
+# No arguments = normal launch (main window shows, no -silent).
+# Pass your own args when wanted, e.g.: steam -silent -applaunch <appid>
+exec env HOME="$APPHOME" "$APPEXEC" "$@"
