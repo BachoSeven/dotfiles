@@ -11,6 +11,9 @@ TMP_SONG="/tmp/current-song"
 CHECK_EXIFTOOL=$(command -v exiftool)
 CHECK_DUNST=$(command -v dunst)
 
+# keep the lyrics dir fed in the background
+command -v lyrics-fetch >/dev/null && setsid -f lyrics-fetch >/dev/null 2>&1
+
 current_title="$(mpc -f %title% current | tr -d '"')"
 current_artist="$(mpc -f %artist% current | tr -d '"')"
 
