@@ -4,8 +4,9 @@
     lyrics-fetch                # current MPD song
     lyrics-fetch ARTIST TITLE   # explicit
 
-Writes $XDG_DATA_HOME/lyrics/<artist> - <title>.txt, using the synced
-(LRC) text when available. Existing non-empty files are left alone.
+Writes $XDG_DATA_HOME/lyrics/<artist> - <title>.txt. Uses the plain
+lyrics, falling back to timestamp-stripped synced text. Existing
+non-empty files are left alone.
 """
 import json
 import os
@@ -101,8 +102,9 @@ def main():
 
     if not rec:
         return 0
-    body = rec.get("syncedLyrics") or rec.get("plainLyrics")
-    if not body:
+    body = rec.get("plainLyrics") or rec.get("syncedLyrics") or ""
+    body = re.sub(r"(?m)^\s*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s?", "", body)
+    if not body.strip():
         return 0
     with open(path, "w") as f:
         f.write(body.rstrip("\n") + "\n")
