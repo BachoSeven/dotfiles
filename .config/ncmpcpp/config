@@ -30,7 +30,7 @@ visualizer_spectrum_hz_max = 20000
 # visualizer_look = "▒░"
 
 ## Custom command that will be executed each time song changes
-execute_on_song_change = musnotify
+execute_on_song_change = song-change
 # execute_on_song_change = notify-send -i ~/.local/share/icons/vinyl.svg "Now Playing" "$(mpc --format '%title% \n%artist% - %album%' current)"
 [misc]
 discard_colors_if_item_is_selected = yes
@@ -44,7 +44,7 @@ data_fetching_delay = "no" # useful for remote servers
 media_library_primary_tag = "album_artist" # artist, album_artist, date, genre, composer, performer.
 media_library_sort_by_mtime = yes
 default_find_mode = wrapped
-lyrics_fetchers = genius, azlyrics, justsomelyrics, jahlyrics, tekstowo, internet
+lyrics_fetchers = genius
 follow_now_playing_lyrics = yes
 fetch_lyrics_for_current_song_in_background = yes
 store_lyrics_in_song_dir = no

@@ -1,0 +1,4 @@
+#!/bin/sh
+# ncmpcpp execute_on_song_change: notification + background lyrics fetch
+setsid -f lyrics-fetch >/dev/null 2>&1
+exec musnotify
