@@ -12,5 +12,11 @@
     "scrollbar": false,
     "thinking": "hide"
   },
+  "keybinds": {
+    "prompt.paste": {
+      "key": "ctrl+v",
+      "preventDefault": true
+    }
+  },
   "animations": true
 }
