@@ -273,7 +273,6 @@ class _CrossSign:
         self.server = server
         self.text = text
         self.key = None
-        self.secrets = {}
         self.device = None
 
     def fail(self, message):
@@ -283,7 +282,7 @@ class _CrossSign:
         try:
             self.key = _decode_recovery_key(self.text)
         except ValueError:
-            self._passphrase = self.text.strip()
+            self._passphrase = self.text.strip().strip("'\"")
             uuid = _crosssign_request(
                 self.server, "GET",
                 ["user", self.server.client.user_id, "account_data",
@@ -291,7 +290,7 @@ class _CrossSign:
             )
             _CROSSSIGN_PENDING[uuid] = self._on_default_key
             return
-        self._fetch("m.cross_signing.master")
+        self._fetch_ssk()
 
     def _on_default_key(self, response):
         key_id = response.data.get("key")
@@ -340,44 +339,68 @@ class _CrossSign:
         if self.key is None:
             self.fail("wrong passphrase")
             return
-        self._fetch("m.cross_signing.master")
+        self._fetch_ssk()
 
-    def _fetch(self, name):
-        self._pending_name = name
+    def _fetch_ssk(self):
         uuid = _crosssign_request(
             self.server, "GET",
-            ["user", self.server.client.user_id, "account_data", name],
+            ["user", self.server.client.user_id, "account_data",
+             "m.cross_signing.self_signing"],
         )
-        _CROSSSIGN_PENDING[uuid] = self._on_secret
+        _CROSSSIGN_PENDING[uuid] = self._on_ssk
 
-    def _on_secret(self, response):
-        name = self._pending_name
+    def _on_ssk(self, response):
         data = response.data
         if response.status_code != 200 or "encrypted" not in data:
-            self.fail("{} not found, is cross-signing set up?".format(name))
+            self.fail("self-signing key not found, is cross-signing set up?")
             return
         enc = next(iter(data["encrypted"].values()))
         try:
-            self.secrets[name] = json.loads(_decrypt_secret(enc, self.key, name))
+            self._ssk_text = _decrypt_secret(
+                enc, self.key, "m.cross_signing.self_signing"
+            )
         except (ValueError, KeyError) as e:
             self.fail(str(e))
             return
-        if name == "m.cross_signing.master":
-            self._fetch("m.cross_signing.self_signing")
-        else:
-            self._sign()
+        uuid = _crosssign_request(
+            self.server, "POST", ["keys", "query"],
+            {"device_keys": {self.server.client.user_id: []}},
+        )
+        _CROSSSIGN_PENDING[uuid] = self._on_keys_query
 
-    def _sign(self):
+    def _on_keys_query(self, response):
         client = self.server.client
-        ssk = self.secrets["m.cross_signing.self_signing"]
+        published = (response.data.get("self_signing_keys") or {}).get(
+            client.user_id
+        )
+        if response.status_code != 200 or not published:
+            self.fail("no published self-signing key for this account")
+            return
+        pub = next(iter(published["keys"].values()))
+        # Clients store the secret either as a JSON key object or as the
+        # raw base64 seed. Accept both.
+        seed = None
         try:
-            key_id, seed = next(iter(ssk["keys"].items()))
-            signing = olm.PkSigning(_b64decode(seed))
-        except (KeyError, StopIteration, ValueError, olm.PkSigningError) as e:
+            obj = json.loads(self._ssk_text)
+            if isinstance(obj, str):
+                obj = json.loads(obj)
+            if isinstance(obj, dict) and "keys" in obj:
+                seed = _b64decode(next(iter(obj["keys"].values())))
+        except (ValueError, KeyError, StopIteration):
+            pass
+        if seed is None:
+            try:
+                seed = _b64decode(self._ssk_text.strip())
+            except ValueError:
+                self.fail("unrecognized self-signing secret format")
+                return
+        try:
+            signing = olm.PkSigning(seed)
+        except (ValueError, olm.PkSigningError) as e:
             self.fail("bad self-signing key: {}".format(e))
             return
-        if signing.public_key != key_id.split(":", 1)[1]:
-            self.fail("recovery key does not match the published keys")
+        if signing.public_key != pub:
+            self.fail("key does not match the published self-signing key")
             return
         try:
             self.device = client.device_store[client.user_id][client.device_id]
@@ -395,7 +418,7 @@ class _CrossSign:
         }
         payload["signatures"] = {
             client.user_id: {
-                "ed25519:" + signing.public_key:
+                "ed25519:" + pub:
                     signing.sign(Api.to_canonical_json(payload)),
             }
         }
