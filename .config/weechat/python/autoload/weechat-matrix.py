@@ -172,15 +172,25 @@ _B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 def _b58decode(text):
     n = 0
     for char in text:
-        n = n * 58 + _B58.index(char)
+        index = _B58.find(char)
+        if index < 0:
+            raise ValueError(
+                "invalid character {!r} in recovery key".format(char)
+            )
+        n = n * 58 + index
     raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
     return b"\x00" * (len(text) - len(text.lstrip("1"))) + raw
 
 
 def _decode_recovery_key(text):
-    raw = _b58decode(text.replace(" ", ""))
+    text = "".join(text.split()).strip("'\"")
+    raw = _b58decode(text)
     if len(raw) != 35 or raw[:2] != b"\x8b\x01":
-        raise ValueError("not a recovery key")
+        raise ValueError(
+            "not a recovery key ({} chars, expected 48 starting with Es)".format(
+                len(text)
+            )
+        )
     parity = 0
     for byte in raw:
         parity ^= byte
