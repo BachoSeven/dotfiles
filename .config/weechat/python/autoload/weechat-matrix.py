@@ -103,6 +103,35 @@ def _fixed_handle_backlog_response(self, response):
 
 MatrixServer.handle_backlog_response = _fixed_handle_backlog_response
 
+# Sending fails with OlmTrustError when the room contains unverified
+# devices, and interactive verification is not an option with some
+# clients. Retry the send ignoring unverified devices instead of
+# dropping the message, with a notice in the room.
+from nio.exceptions import OlmTrustError
+
+_room_send_message = MatrixServer.room_send_message
+
+
+def _room_send_message_trust(
+    self, room_buffer, formatted, msgtype="m.text",
+    ignore_unverified_devices=False, in_reply_to_event_id="",
+):
+    try:
+        return _room_send_message(
+            self, room_buffer, formatted, msgtype,
+            ignore_unverified_devices, in_reply_to_event_id,
+        )
+    except OlmTrustError:
+        room_buffer.error(
+            "Unverified devices in room, sharing keys with them anyway."
+        )
+        return _room_send_message(
+            self, room_buffer, formatted, msgtype, True, in_reply_to_event_id,
+        )
+
+
+MatrixServer.room_send_message = _room_send_message_trust
+
 # Imported keys and late room keys never re-decrypt lines already printed:
 # the plugin only decrypts events as they arrive. Decrypt the stored
 # undecrypted events again after an import and whenever a room key arrives.
@@ -149,11 +178,12 @@ def _fixed_handle_sync(self, response):
 
 MatrixServer._handle_sync = _fixed_handle_sync
 
-# Cross-sign this device with the account recovery key. The plugin has no
-# secret storage support, so fetch the cross-signing keys from account
-# data, decrypt them (m.secret_storage.v1.aes-hmac-sha2), sign this device
-# with the self-signing key and upload the signature. Other clients then
-# see this device as verified. Usage: /crosssign <recovery key>
+# Cross-sign this device with the account recovery key or the secret
+# storage passphrase. The plugin has no secret storage support, so fetch
+# the cross-signing keys from account data, decrypt them
+# (m.secret_storage.v1.aes-hmac-sha2), sign this device with the
+# self-signing key and upload the signature. Other clients then see this
+# device as verified. Usage: /crosssign <recovery key or passphrase>
 import base64
 import hashlib
 import hmac
@@ -161,7 +191,7 @@ import hmac
 import olm
 from Crypto.Cipher import AES
 from Crypto.Hash import SHA256
-from Crypto.Protocol.KDF import HKDF
+from Crypto.Protocol.KDF import HKDF, PBKDF2
 from nio.api import Api
 from nio.client.http_client import RequestInfo
 from nio.responses import Response
@@ -239,9 +269,10 @@ def _crosssign_request(server, method, parts, body=None):
 
 
 class _CrossSign:
-    def __init__(self, server, key):
+    def __init__(self, server, text):
         self.server = server
-        self.key = key
+        self.text = text
+        self.key = None
         self.secrets = {}
         self.device = None
 
@@ -249,6 +280,66 @@ class _CrossSign:
         self.server.error("crosssign: {}".format(message))
 
     def start(self):
+        try:
+            self.key = _decode_recovery_key(self.text)
+        except ValueError:
+            self._passphrase = self.text.strip()
+            uuid = _crosssign_request(
+                self.server, "GET",
+                ["user", self.server.client.user_id, "account_data",
+                 "m.secret_storage.default_key"],
+            )
+            _CROSSSIGN_PENDING[uuid] = self._on_default_key
+            return
+        self._fetch("m.cross_signing.master")
+
+    def _on_default_key(self, response):
+        key_id = response.data.get("key")
+        if response.status_code != 200 or not key_id:
+            self.fail("no secret storage default key found")
+            return
+        uuid = _crosssign_request(
+            self.server, "GET",
+            ["user", self.server.client.user_id, "account_data",
+             "m.secret_storage.key." + key_id],
+        )
+        _CROSSSIGN_PENDING[uuid] = self._on_key_description
+
+    def _on_key_description(self, response):
+        info = response.data
+        pp = info.get("passphrase") or {}
+        if response.status_code != 200 or pp.get("algorithm") != "m.pbkdf2":
+            self.fail("secret storage key is not passphrase-based")
+            return
+        salt = pp["salt"].encode()
+        iterations = pp["iterations"]
+        bits = [pp.get("bits", 256)]
+        if bits[0] != 256:
+            bits.append(256)
+        for num_bits in bits:
+            key = PBKDF2(
+                self._passphrase.encode(), salt, dkLen=num_bits // 8,
+                count=iterations,
+                prf=lambda p, s: hmac.new(p, s, hashlib.sha512).digest(),
+            )
+            if "iv" not in info or "mac" not in info:
+                self.key = key
+                break
+            derived = HKDF(key, 64, b"\x00" * 8, SHA256, context=b"")
+            iv = _b64decode(info["iv"])
+            cipher = AES.new(
+                derived[:32], AES.MODE_CTR,
+                nonce=iv[:8], initial_value=int.from_bytes(iv[8:], "big"),
+            )
+            check = hmac.new(
+                derived[32:], cipher.encrypt(b"\x00" * 32), hashlib.sha256
+            ).digest()
+            if check == _b64decode(info["mac"]):
+                self.key = key
+                break
+        if self.key is None:
+            self.fail("wrong passphrase")
+            return
         self._fetch("m.cross_signing.master")
 
     def _fetch(self, name):
@@ -335,12 +426,10 @@ def _crosssign_cb(data, buffer, args):
             if not server.connected or not server.client.logged_in:
                 server.error("crosssign: not logged in")
                 return W.WEECHAT_RC_OK
-            try:
-                key = _decode_recovery_key(args.strip())
-            except ValueError as e:
-                server.error("crosssign: {}".format(e))
+            if not args.strip():
+                server.error("crosssign: give the recovery key or passphrase")
                 return W.WEECHAT_RC_OK
-            _CrossSign(server, key).start()
+            _CrossSign(server, args).start()
             return W.WEECHAT_RC_OK
     W.prnt("", "{}crosssign: run it in a matrix buffer".format(
         W.prefix("error")))
@@ -349,8 +438,8 @@ def _crosssign_cb(data, buffer, args):
 
 W.hook_command(
     "crosssign",
-    "Cross-sign this device with the account recovery key",
-    "<recovery-key>",
+    "Cross-sign this device with the recovery key or secret storage passphrase",
+    "<recovery-key|passphrase>",
     "Fetches the cross-signing keys from secret storage, signs this "
     "device with the self-signing key and uploads the signature, so "
     "other clients see this device as verified.",
