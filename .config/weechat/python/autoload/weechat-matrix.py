@@ -1,4 +1,4 @@
-# weechat-matrix 0.3.0 (unmaintained since 2023) with two local fixes.
+# weechat-matrix 0.3.0 (unmaintained since 2023) with local fixes.
 #
 # WeeChat runs every Python script in its own interpreter, so the fixes have
 # to be in the same file as the plugin: run the installed script here, then
@@ -65,6 +65,303 @@ def _tolerant_decrypt_and_read(infile, passphrase):
 
 
 _olm_machine.decrypt_and_read = _tolerant_decrypt_and_read
+
+# Incremental syncs (seen with tuwunel) list joined rooms with an empty
+# timeline and no prev_batch token, so PgUp silently refuses to fetch
+# history. The current sync token is a valid starting point for /messages.
+from matrix.server import MatrixServer
+
+_room_get_messages = MatrixServer.room_get_messages
+
+
+def _fixed_room_get_messages(self, room_id):
+    room_buffer = self.find_room_from_id(room_id)
+    if not room_buffer.prev_batch:
+        room_buffer.prev_batch = self.next_batch
+    fetched = _room_get_messages(self, room_id)
+    if not fetched:
+        self.info(
+            "History fetch for {} skipped: connected={}, logged_in={}, "
+            "fetch pending={}, no token={}".format(
+                room_id, self.connected, self.client.logged_in,
+                room_buffer.backlog_pending, not room_buffer.prev_batch,
+            )
+        )
+    return fetched
+
+
+MatrixServer.room_get_messages = _fixed_room_get_messages
+
+_handle_backlog_response = MatrixServer.handle_backlog_response
+
+
+def _fixed_handle_backlog_response(self, response):
+    _handle_backlog_response(self, response)
+    if not response.chunk:
+        self.info("No older messages returned for {}".format(response.room_id))
+
+
+MatrixServer.handle_backlog_response = _fixed_handle_backlog_response
+
+# Imported keys and late room keys never re-decrypt lines already printed:
+# the plugin only decrypts events as they arrive. Decrypt the stored
+# undecrypted events again after an import and whenever a room key arrives.
+from nio import EncryptionError
+from nio.events import MegolmEvent, RoomKeyEvent
+
+
+def _redecrypt_printed(server, room_buffer):
+    for event in list(room_buffer.undecrypted_events):
+        try:
+            decrypted = server.client.decrypt_event(event)
+        except EncryptionError:
+            continue
+        if decrypted and not isinstance(decrypted, MegolmEvent):
+            room_buffer.undecrypted_events.remove(event)
+            room_buffer.replace_undecrypted_line(decrypted)
+
+
+import matrix.commands as _commands
+
+_olm_import_command = _commands.olm_import_command
+
+
+def _import_and_redecrypt(server, args):
+    _olm_import_command(server, args)
+    for room_buffer in server.room_buffers.values():
+        _redecrypt_printed(server, room_buffer)
+
+
+_commands.olm_import_command = _import_and_redecrypt
+
+_handle_sync = MatrixServer._handle_sync
+
+
+def _fixed_handle_sync(self, response):
+    _handle_sync(self, response)
+    for event in response.to_device_events:
+        if isinstance(event, RoomKeyEvent):
+            try:
+                self.decrypt_printed_messages(event)
+            except EncryptionError:
+                pass
+
+
+MatrixServer._handle_sync = _fixed_handle_sync
+
+# Cross-sign this device with the account recovery key. The plugin has no
+# secret storage support, so fetch the cross-signing keys from account
+# data, decrypt them (m.secret_storage.v1.aes-hmac-sha2), sign this device
+# with the self-signing key and upload the signature. Other clients then
+# see this device as verified. Usage: /crosssign <recovery key>
+import base64
+import hashlib
+import hmac
+
+import olm
+from Crypto.Cipher import AES
+from Crypto.Hash import SHA256
+from Crypto.Protocol.KDF import HKDF
+from nio.api import Api
+from nio.client.http_client import RequestInfo
+from nio.responses import Response
+
+_B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def _b58decode(text):
+    n = 0
+    for char in text:
+        n = n * 58 + _B58.index(char)
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return b"\x00" * (len(text) - len(text.lstrip("1"))) + raw
+
+
+def _decode_recovery_key(text):
+    raw = _b58decode(text.replace(" ", ""))
+    if len(raw) != 35 or raw[:2] != b"\x8b\x01":
+        raise ValueError("not a recovery key")
+    parity = 0
+    for byte in raw:
+        parity ^= byte
+    if parity:
+        raise ValueError("recovery key parity mismatch")
+    return raw[2:34]
+
+
+def _b64decode(text):
+    return base64.b64decode(text + "=" * (-len(text) % 4))
+
+
+def _decrypt_secret(enc, key, name):
+    derived = HKDF(key, 64, b"\x00" * 8, SHA256, context=name.encode())
+    ciphertext = _b64decode(enc["ciphertext"])
+    mac = hmac.new(derived[32:], ciphertext, hashlib.sha256).digest()
+    if mac != _b64decode(enc["mac"]):
+        raise ValueError("bad MAC, wrong recovery key?")
+    iv = _b64decode(enc["iv"])
+    cipher = AES.new(
+        derived[:32], AES.MODE_CTR,
+        nonce=iv[:8], initial_value=int.from_bytes(iv[8:], "big"),
+    )
+    return cipher.decrypt(ciphertext).decode()
+
+
+class _CrossSignResponse(Response):
+    @classmethod
+    def from_dict(cls, parsed_dict):
+        response = cls()
+        response.data = parsed_dict
+        return response
+
+
+_CROSSSIGN_PENDING = {}
+
+
+def _crosssign_request(server, method, parts, body=None):
+    client = server.client
+    path = Api._build_path(parts, {"access_token": client.access_token})
+    api = (method, path) if body is None else (method, path, json.dumps(body))
+    request = client._build_request(api)
+    uuid, data = client._send(request, RequestInfo(_CrossSignResponse))
+    server.send(data)
+    return uuid
+
+
+class _CrossSign:
+    def __init__(self, server, key):
+        self.server = server
+        self.key = key
+        self.secrets = {}
+        self.device = None
+
+    def fail(self, message):
+        self.server.error("crosssign: {}".format(message))
+
+    def start(self):
+        self._fetch("m.cross_signing.master")
+
+    def _fetch(self, name):
+        self._pending_name = name
+        uuid = _crosssign_request(
+            self.server, "GET",
+            ["user", self.server.client.user_id, "account_data", name],
+        )
+        _CROSSSIGN_PENDING[uuid] = self._on_secret
+
+    def _on_secret(self, response):
+        name = self._pending_name
+        data = response.data
+        if response.status_code != 200 or "encrypted" not in data:
+            self.fail("{} not found, is cross-signing set up?".format(name))
+            return
+        enc = next(iter(data["encrypted"].values()))
+        try:
+            self.secrets[name] = json.loads(_decrypt_secret(enc, self.key, name))
+        except (ValueError, KeyError) as e:
+            self.fail(str(e))
+            return
+        if name == "m.cross_signing.master":
+            self._fetch("m.cross_signing.self_signing")
+        else:
+            self._sign()
+
+    def _sign(self):
+        client = self.server.client
+        ssk = self.secrets["m.cross_signing.self_signing"]
+        try:
+            key_id, seed = next(iter(ssk["keys"].items()))
+            signing = olm.PkSigning(_b64decode(seed))
+        except (KeyError, StopIteration, ValueError, olm.PkSigningError) as e:
+            self.fail("bad self-signing key: {}".format(e))
+            return
+        if signing.public_key != key_id.split(":", 1)[1]:
+            self.fail("recovery key does not match the published keys")
+            return
+        try:
+            self.device = client.device_store[client.user_id][client.device_id]
+        except KeyError:
+            self.fail("own device not in the store yet, retry after a sync")
+            return
+        payload = {
+            "algorithms": [
+                "m.olm.v1.curve25519-aes-sha2",
+                "m.megolm.v1.aes-sha2",
+            ],
+            "device_id": self.device.device_id,
+            "keys": self.device.keys,
+            "user_id": client.user_id,
+        }
+        payload["signatures"] = {
+            client.user_id: {
+                "ed25519:" + signing.public_key:
+                    signing.sign(Api.to_canonical_json(payload)),
+            }
+        }
+        uuid = _crosssign_request(
+            self.server, "POST", ["keys", "signatures", "upload"],
+            {client.user_id: {self.device.device_id: payload}},
+        )
+        _CROSSSIGN_PENDING[uuid] = self._on_upload
+
+    def _on_upload(self, response):
+        data = response.data
+        if response.status_code != 200 or data.get("failures"):
+            self.fail("signature upload failed: {}".format(data))
+            return
+        self.server.client.verify_device(self.device)
+        self.server.info(
+            "Device {} cross-signed and marked verified.".format(
+                self.device.device_id
+            )
+        )
+        W.bar_item_update("buffer_modes")
+        W.bar_item_update("matrix_modes")
+
+
+def _crosssign_cb(data, buffer, args):
+    for server in SERVERS.values():
+        if buffer in server.buffers.values() or buffer == server.server_buffer:
+            if not server.connected or not server.client.logged_in:
+                server.error("crosssign: not logged in")
+                return W.WEECHAT_RC_OK
+            try:
+                key = _decode_recovery_key(args.strip())
+            except ValueError as e:
+                server.error("crosssign: {}".format(e))
+                return W.WEECHAT_RC_OK
+            _CrossSign(server, key).start()
+            return W.WEECHAT_RC_OK
+    W.prnt("", "{}crosssign: run it in a matrix buffer".format(
+        W.prefix("error")))
+    return W.WEECHAT_RC_OK
+
+
+W.hook_command(
+    "crosssign",
+    "Cross-sign this device with the account recovery key",
+    "<recovery-key>",
+    "Fetches the cross-signing keys from secret storage, signs this "
+    "device with the self-signing key and uploads the signature, so "
+    "other clients see this device as verified.",
+    "",
+    "_crosssign_cb",
+    "",
+)
+
+_handle_response = MatrixServer.handle_response
+
+
+def _fixed_handle_response(self, response):
+    if isinstance(response, _CrossSignResponse):
+        handler = _CROSSSIGN_PENDING.pop(response.uuid, None)
+        if handler:
+            handler(response)
+        return
+    _handle_response(self, response)
+
+
+MatrixServer.handle_response = _fixed_handle_response
 
 _unload = matrix_unload_cb
 
