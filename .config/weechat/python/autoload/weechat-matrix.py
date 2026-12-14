@@ -1,0 +1,48 @@
+# weechat-matrix 0.3.0 (unmaintained since 2023) with two local fixes.
+#
+# WeeChat runs every Python script in its own interpreter, so the fixes have
+# to be in the same file as the plugin: run the installed script here, then
+# patch what it just defined. The installed file is read at every start, so a
+# package update needs nothing here.
+#
+# 1. A transaction id that this client did not generate arrived on a timeline
+#    event (seen with tuwunel). The plugin takes every transaction id for one
+#    of its own UUIDs and raises "badly formed hexadecimal UUID string" in the
+#    sync callback, which stops the sync loop. Foreign ids are cleared, so the
+#    message is printed like any other.
+# 2. weechat does not save matrix.conf on quit: the plugin frees it while the
+#    script unloads, before the other files are written. Changes made with
+#    /set or /matrix server add were lost. Save it at unload, while the plugin
+#    still holds its options.
+
+import weechat
+
+PLUGIN = "/usr/share/weechat/python/weechat-matrix.py"
+
+with open(PLUGIN) as _plugin_file:
+    exec(compile(_plugin_file.read(), PLUGIN, "exec"), globals())
+
+from uuid import UUID
+
+from matrix.buffer import RoomBuffer
+
+_timeline_event = RoomBuffer.handle_timeline_event
+
+
+def _fixed_timeline_event(self, event, extra_tags=None):
+    if getattr(event, "transaction_id", None):
+        try:
+            UUID(event.transaction_id)
+        except ValueError:
+            event.transaction_id = None
+    return _timeline_event(self, event, extra_tags)
+
+
+RoomBuffer.handle_timeline_event = _fixed_timeline_event
+
+_unload = matrix_unload_cb
+
+
+def matrix_unload_cb():
+    weechat.config_write(G.CONFIG._ptr)
+    return _unload()
