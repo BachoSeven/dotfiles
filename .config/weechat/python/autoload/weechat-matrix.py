@@ -47,6 +47,25 @@ def _fixed_timeline_event(self, event, extra_tags=None):
 
 RoomBuffer.handle_timeline_event = _fixed_timeline_event
 
+# Element exports some Megolm sessions with empty sender_claimed_keys, which
+# nio rejects with "'ed25519' is a required property". Fill it with an empty
+# string: the Megolm session key is still usable for decryption.
+import json
+from nio.crypto import olm_machine as _olm_machine
+
+_decrypt_and_read = _olm_machine.decrypt_and_read
+
+
+def _tolerant_decrypt_and_read(infile, passphrase):
+    sessions = json.loads(_decrypt_and_read(infile, passphrase))
+    for session in sessions:
+        if isinstance(session, dict) and session.get("sender_claimed_keys") == {}:
+            session["sender_claimed_keys"] = {"ed25519": ""}
+    return json.dumps(sessions).encode()
+
+
+_olm_machine.decrypt_and_read = _tolerant_decrypt_and_read
+
 _unload = matrix_unload_cb
 
 
