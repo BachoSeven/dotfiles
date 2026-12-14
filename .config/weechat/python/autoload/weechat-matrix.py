@@ -194,6 +194,7 @@ from Crypto.Hash import SHA256
 from Crypto.Protocol.KDF import HKDF, PBKDF2
 from nio.api import Api
 from nio.client.http_client import RequestInfo
+from nio.crypto.device import OlmDevice
 from nio.responses import Response
 
 _B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -402,20 +403,29 @@ class _CrossSign:
         if signing.public_key != pub:
             self.fail("key does not match the published self-signing key")
             return
+        # nio never stores our own device, take it from the query response
         try:
-            self.device = client.device_store[client.user_id][client.device_id]
+            published_device = response.data["device_keys"][
+                client.user_id
+            ][client.device_id]
+            payload = {
+                k: published_device[k]
+                for k in ("algorithms", "keys", "device_id", "user_id")
+            }
         except KeyError:
-            self.fail("own device not in the store yet, retry after a sync")
+            self.fail("own device not returned by the keys query")
             return
-        payload = {
-            "algorithms": [
-                "m.olm.v1.curve25519-aes-sha2",
-                "m.megolm.v1.aes-sha2",
-            ],
-            "device_id": self.device.device_id,
-            "keys": self.device.keys,
-            "user_id": client.user_id,
-        }
+        keys = payload["keys"]
+        self.device = OlmDevice(
+            client.user_id, client.device_id,
+            {
+                "ed25519": keys["ed25519:" + client.device_id],
+                "curve25519": keys["curve25519:" + client.device_id],
+            },
+            display_name=(published_device.get("unsigned") or {}).get(
+                "device_display_name", ""
+            ),
+        )
         payload["signatures"] = {
             client.user_id: {
                 "ed25519:" + pub:
