@@ -88,7 +88,8 @@
 	alias chill='mpv --no-video https://yewtu.be/watch?v=jfKfPfyJRdk'
 	alias anonradio='mpv --no-video http://anonradio.net:8000/anonradio'
 	alias matrix='unimatrix -a -f -b -s 96 -l m'
-	alias mx='weechat'
+	# enchant probes spell backends that are not installed
+	alias mx='weechat 2> >(grep -v libenchant-WARNING >&2)'
 	alias P='patch -p1 <'
 	alias nf='neofetch'
 	alias pf='pfetch'
