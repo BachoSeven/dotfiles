@@ -22,6 +22,13 @@ PLUGIN = "/usr/share/weechat/python/weechat-matrix.py"
 with open(PLUGIN) as _plugin_file:
     exec(compile(_plugin_file.read(), PLUGIN, "exec"), globals())
 
+# The plugin keeps the server buffer merged into core unless this is set, and
+# /olm only works in its own buffer. Set it before the buffer is created; the
+# plugin then unmerges it itself.
+weechat.config_option_set(
+    weechat.config_get("matrix.look.server_buffer"), "independent", 1
+)
+
 from uuid import UUID
 
 from matrix.buffer import RoomBuffer
