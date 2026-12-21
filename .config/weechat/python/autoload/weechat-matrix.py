@@ -7,9 +7,10 @@
 #
 # 1. A transaction id that this client did not generate arrived on a timeline
 #    event (seen with tuwunel). The plugin takes every transaction id for one
-#    of its own UUIDs and raises "badly formed hexadecimal UUID string" in the
-#    sync callback, which stops the sync loop. Foreign ids are cleared, so the
-#    message is printed like any other.
+#    of its own UUIDs and either raises "badly formed hexadecimal UUID
+#    string" in the sync callback, stopping the sync loop, or silently drops
+#    messages sent by this user's other clients (which also use UUID ids).
+#    Only keep ids that match a message this WeeChat actually sent.
 # 2. weechat does not save matrix.conf on quit: the plugin frees it while the
 #    script unloads, before the other files are written. Changes made with
 #    /set or /matrix server add were lost. Save it at unload, while the plugin
@@ -37,10 +38,17 @@ _timeline_event = RoomBuffer.handle_timeline_event
 
 
 def _fixed_timeline_event(self, event, extra_tags=None):
-    if getattr(event, "transaction_id", None):
+    transaction_id = getattr(event, "transaction_id", None)
+    if transaction_id:
+        keep = False
         try:
-            UUID(event.transaction_id)
-        except ValueError:
+            uuid = (transaction_id if isinstance(transaction_id, UUID)
+                    else UUID(transaction_id))
+            keep = (uuid in self.sent_messages_queue
+                    or uuid in self.printed_before_ack_queue)
+        except (ValueError, TypeError):
+            pass
+        if not keep:
             event.transaction_id = None
     return _timeline_event(self, event, extra_tags)
 
