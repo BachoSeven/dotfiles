@@ -48,8 +48,11 @@ vimode is loaded, so the input line has vim modes.
 - `/buffer <room name>` jumps to a room (`human_buffer_names` is on).
 - PgUp fetches older messages, 50 at a time, until the start of the room.
 - `/olm info all <user-id>`: the devices of a user.
+- A device cross-signed by its owner is trusted, no `⚠` on its messages.
+  Identities are pinned on first sight; `/identity <user-id>` shows one,
+  `/identity accept <user-id>` takes a changed one after checking with them.
 - `/olm verify <user-id> *`: trust the devices of a user without the emoji
-  check. `/olm blacklist <user-id> <device>` to never share keys with one.
+  check, for ones never cross-signed. `/olm blacklist <user-id> <device>` to never share keys with one.
 - `/olm import <file> <passphrase>`: room keys exported from another client.
   Lines already shown as undecryptable are decrypted again.
 
