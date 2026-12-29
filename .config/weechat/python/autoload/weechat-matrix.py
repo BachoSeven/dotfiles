@@ -57,6 +57,12 @@ _OPTIONS = {
         "ones are still skipped), so messages are never held back; off: "
         "plugin default, resend the message or use /send-anyways",
     ),
+    "cross_signing_trust": (
+        "on",
+        "on: trust devices signed by their owner's cross-signing identity, "
+        "pinned on first use (see /help identity); off: only devices "
+        "verified in this client",
+    ),
     "backlog_limit": (
         "50",
         "number of events fetched per history request (PgUp), 1-500",
@@ -610,3 +616,243 @@ def _patched_handle_response(self, response):
 
 
 MatrixServer.handle_response = _patched_handle_response
+
+# Cross-signing trust. The plugin only trusts devices verified one by one in
+# its own store, so every message from a contact's devices carried the
+# warning sign, however they were verified elsewhere. Trust a device when it
+# is signed by its owner's self-signing key, which is signed by the owner's
+# master key, as current clients do. The master key is pinned the first time
+# it is seen (trust on first use); if it changes later, that user's devices
+# lose this trust until /identity accept. This applies to the warning sign,
+# the room trust mode and key sharing alike, since nio asks
+# is_device_verified for all three.
+from nio.crypto.olm_machine import Olm as _Olm
+from nio.responses import KeysQueryResponse
+
+_PINS_PATH = os.path.join(
+    weechat.info_get("weechat_data_dir", ""), "matrix",
+    "cross_signing_pins.json",
+)
+_CROSS_SIGNED = {}      # (own user, user) -> {device id: ed25519 key}
+_IDENTITY_CHANGED = {}  # (own user, user) -> new master key
+_IDENTITY_REPORTED = set()
+
+
+def _load_pins():
+    try:
+        with open(_PINS_PATH) as pins_file:
+            pins = json.load(pins_file)
+        return pins if isinstance(pins, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+_PINS = _load_pins()    # own user -> {user: master key}
+
+
+def _save_pins():
+    tmp = _PINS_PATH + ".tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as pins_file:
+            json.dump(_PINS, pins_file, indent=1, sort_keys=True)
+        os.replace(tmp, _PINS_PATH)
+    except OSError as e:
+        W.prnt("", "{}matrix: cannot save {}: {}".format(
+            W.prefix("error"), _PINS_PATH, e))
+
+
+def _only_key(obj):
+    keys = list(((obj or {}).get("keys") or {}).values())
+    return keys[0] if len(keys) == 1 else None
+
+
+def _signed_by(obj, user_id, key):
+    signature = ((obj.get("signatures") or {}).get(user_id) or {}).get(
+        "ed25519:" + key)
+    if not signature:
+        return False
+    body = {k: v for k, v in obj.items() if k not in ("signatures", "unsigned")}
+    try:
+        olm.ed25519_verify(key, Api.to_canonical_json(body), signature)
+    except olm.OlmVerifyError:
+        return False
+    return True
+
+
+def _cross_key(obj, user_id, usage):
+    key = _only_key(obj)
+    if key and obj.get("user_id") == user_id and usage in obj.get("usage", []):
+        return key
+    return None
+
+
+def _update_cross_signing(machine, response):
+    own = machine.user_id
+    pins = _PINS.setdefault(own, {})
+    masters = getattr(response, "master_keys", {}) or {}
+    ssks = getattr(response, "self_signing_keys", {}) or {}
+    pins_changed = False
+    for user_id, devices in response.device_keys.items():
+        trusted = _CROSS_SIGNED[(own, user_id)] = {}
+        master = _cross_key(masters.get(user_id), user_id, "master")
+        if not master:
+            continue
+        pinned = pins.get(user_id)
+        if pinned is None:
+            pins[user_id] = pinned = master
+            pins_changed = True
+        if pinned != master:
+            _IDENTITY_CHANGED[(own, user_id)] = master
+            continue
+        _IDENTITY_CHANGED.pop((own, user_id), None)
+        ssk_obj = ssks.get(user_id)
+        ssk = _cross_key(ssk_obj, user_id, "self_signing")
+        if not ssk or not _signed_by(ssk_obj, user_id, master):
+            continue
+        for device_id, payload in devices.items():
+            ed25519 = (payload.get("keys") or {}).get("ed25519:" + device_id)
+            if (ed25519 and payload.get("user_id") == user_id
+                    and payload.get("device_id") == device_id
+                    and _signed_by(payload, user_id, ssk)):
+                trusted[device_id] = ed25519
+    if pins_changed:
+        _save_pins()
+
+
+def _server_of(machine):
+    for server in SERVERS.values():
+        if server.client and server.client.olm is machine:
+            return server
+    return None
+
+
+_kq_from_dict = KeysQueryResponse.from_dict.__func__
+
+
+def _kq_patched_from_dict(cls, parsed_dict, *args):
+    response = _kq_from_dict(cls, parsed_dict, *args)
+    if isinstance(response, KeysQueryResponse):
+        response.master_keys = parsed_dict.get("master_keys") or {}
+        response.self_signing_keys = parsed_dict.get("self_signing_keys") or {}
+    return response
+
+
+KeysQueryResponse.from_dict = classmethod(_kq_patched_from_dict)
+
+_handle_key_query = _Olm._handle_key_query
+
+
+def _patched_handle_key_query(self, response):
+    _handle_key_query(self, response)
+    _update_cross_signing(self, response)
+    server = _server_of(self)
+    for (own, user_id), _ in list(_IDENTITY_CHANGED.items()):
+        if own != self.user_id or (own, user_id) in _IDENTITY_REPORTED:
+            continue
+        _IDENTITY_REPORTED.add((own, user_id))
+        if server:
+            server.error(
+                "the cross-signing identity of {0} changed, their devices "
+                "are untrusted until you check with them and run "
+                "/identity accept {0}".format(user_id)
+            )
+    W.bar_item_update("buffer_modes")
+    W.bar_item_update("matrix_modes")
+
+
+_Olm._handle_key_query = _patched_handle_key_query
+
+_is_device_verified = _Olm.is_device_verified
+
+
+def _patched_is_device_verified(self, device):
+    if _is_device_verified(self, device):
+        return True
+    if not _opt_on("cross_signing_trust"):
+        return False
+    trusted = _CROSS_SIGNED.get((self.user_id, device.user_id), {})
+    return trusted.get(device.id) == device.ed25519
+
+
+_Olm.is_device_verified = _patched_is_device_verified
+
+# nio keeps device keys between runs and only queries users whose devices
+# changed, so cross-signing keys would be missing after a restart. Query
+# every member of encrypted rooms once per login.
+_handle_sync_xsign = MatrixServer._handle_sync
+
+
+def _patched_handle_sync_xsign(self, response):
+    _handle_sync_xsign(self, response)
+    client = self.client
+    if client.olm and not getattr(client, "cross_signing_bootstrapped", False):
+        client.cross_signing_bootstrapped = True
+        users = {client.user_id}
+        for room in client.rooms.values():
+            if room.encrypted:
+                users.update(room.users)
+        client.olm.users_for_key_query.update(users)
+
+
+MatrixServer._handle_sync = _patched_handle_sync_xsign
+
+
+def _identity_cb(data, buffer, args):
+    argv = args.split()
+    for server in SERVERS.values():
+        if buffer not in server.buffers.values() and buffer != server.server_buffer:
+            continue
+        olm_machine = server.client.olm if server.client else None
+        if not olm_machine:
+            server.error("identity: not logged in")
+            return W.WEECHAT_RC_OK
+        own = olm_machine.user_id
+        if len(argv) == 2 and argv[0] == "accept":
+            user_id = argv[1]
+            new = _IDENTITY_CHANGED.pop((own, user_id), None)
+            if not new:
+                server.error("identity: no changed identity for " + user_id)
+                return W.WEECHAT_RC_OK
+            _PINS.setdefault(own, {})[user_id] = new
+            _IDENTITY_REPORTED.discard((own, user_id))
+            _save_pins()
+            olm_machine.users_for_key_query.add(user_id)
+            server.info("identity: new identity of {} accepted".format(user_id))
+        elif len(argv) == 1:
+            user_id = argv[0]
+            pinned = _PINS.get(own, {}).get(user_id)
+            devices = _CROSS_SIGNED.get((own, user_id), {})
+            if (own, user_id) in _IDENTITY_CHANGED:
+                state = "CHANGED, see /help identity"
+            elif pinned:
+                state = "pinned"
+            else:
+                state = "unknown (not cross-signed or not queried yet)"
+            server.info("identity of {}: {}{}".format(
+                user_id, state, ", master key " + pinned if pinned else ""))
+            server.info("cross-signed devices: {}".format(
+                ", ".join(sorted(devices)) or "none"))
+        else:
+            server.error("identity: see /help identity")
+        return W.WEECHAT_RC_OK
+    W.prnt("", "{}identity: run it in a matrix buffer".format(
+        W.prefix("error")))
+    return W.WEECHAT_RC_OK
+
+
+W.hook_command(
+    "identity",
+    "show or accept the cross-signing identity of a user",
+    "<user-id> || accept <user-id>",
+    "Devices signed by their owner's cross-signing identity are trusted "
+    "(plugins.var.python.matrix.cross_signing_trust). An identity is pinned "
+    "when first seen; if it changes, that user's devices are untrusted "
+    "until you accept the new one. Check with them first: a changed "
+    "identity can also mean a compromised account or homeserver.\n\n"
+    "  <user-id>: pinned state and cross-signed devices\n"
+    "   accept: pin the user's new identity",
+    "accept %(matrix_users)|%(matrix_users)",
+    "_identity_cb",
+    "",
+)
