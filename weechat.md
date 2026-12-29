@@ -3,6 +3,18 @@
 Short reference for this setup. Anything not listed is a WeeChat default:
 `/key list` shows every key, `/help <command>` explains a command.
 
+## Install
+
+Arch, from the repos and the AUR:
+
+    pacman -S weechat aspell-en
+    paru -S weechat-matrix weechat-vimode-git weechat-edit-git weechat-notify-send
+
+`weechat-matrix` pulls in python-matrix-nio, python-olm, python-pycryptodome
+and the rest. Then copy `.config/weechat/` (without `sec.conf`), link
+`/usr/share/weechat/python/{vimode,edit,notify_send}.py` into
+`python/autoload/`, and set the matrix server and `/secure set mxpass`.
+
 ## Modes
 
 vimode is loaded, so the input line has vim modes.
@@ -49,7 +61,8 @@ vimode is loaded, so the input line has vim modes.
 Emoji verification is useless here: Sable and Voyage cancel the plugin's
 legacy SAS flow, Element and Nheko no longer offer password login. Cross-sign
 with the recovery key or the secret storage passphrase instead, through the
-secure store so it stays out of the input history:
+secure store so it never shows on screen (typed directly, it is masked and
+kept out of the history):
 
     /secure set ssss <recovery key or passphrase>
     /crosssign ${sec.data.ssss}
@@ -70,8 +83,8 @@ Sable and Voyage then show the device as verified.
   every start, so a package update needs no change here.
 - The wrapper fixes messages from other clients being dropped, history on
   tuwunel, Element key imports, and saves `matrix.conf` on quit.
-- `plugins.var.python.matrix.trust_unverified` is on, in the untracked
-  `plugins.conf`: room keys always go to unverified devices, so a new device
+- `plugins.conf` is tracked too. `plugins.var.python.matrix.trust_unverified`
+  is on there: room keys always go to unverified devices, so a new device
   of a contact never holds a message back. Off, resend or `/send-anyways`.
 - Never `/python reload` it: nio does not survive a second interpreter and
   the plugin stays gone until a restart. Restart `mx` instead.
