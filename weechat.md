@@ -87,8 +87,9 @@ Sable and Voyage then show the device as verified.
 - The wrapper fixes messages from other clients being dropped, history on
   tuwunel, Element key imports, and saves `matrix.conf` on quit.
 - `plugins.conf` is tracked too. `plugins.var.python.matrix.trust_unverified`
-  is on there: room keys always go to unverified devices, so a new device
-  of a contact never holds a message back. Off, resend or `/send-anyways`.
+  is off there: cross-signed devices get room keys anyway. A message to a
+  room with a device nobody cross-signed is held back: resend it or run
+  `/send-anyways`.
 - Never `/python reload` it: nio does not survive a second interpreter and
   the plugin stays gone until a restart. Restart `mx` instead.
 - `logger.file.auto_log` is off, no plaintext logs. Older ones in `logs/` are
