@@ -33,30 +33,49 @@ vimode is loaded, so the input line has vim modes.
 - `/matrix help <topic>`: the topic is required.
 - `Alt-k`, then `r` on a message: reply to it.
 - `/edit` and `/fenced`: compose in `$EDITOR`, plain or inside code fences.
+- `/buffer <room name>` jumps to a room (`human_buffer_names` is on).
+- PgUp fetches older messages, 50 at a time, until the start of the room.
 - `/olm info all <user-id>`: the devices of a user.
-- `/olm verification start|accept|confirm|cancel <user-id> <device-id>`:
-  interactive check with emoji.
 - `/olm verify <user-id> *`: trust the devices of a user without the emoji
-  check.
+  check. `/olm blacklist <user-id> <device>` to never share keys with one.
+- `/olm import <file> <passphrase>`: room keys exported from another client.
+  Lines already shown as undecryptable are decrypted again.
 
-`/olm` prints into the server buffer, which is merged with the core one. Run
-it there: from a room nothing seems to happen.
+`/olm` and `/crosssign` only work in a matrix buffer: the server buffer
+(independent, not merged with core) or a room.
 
-Start a verification from weechat. The plugin only handles the to-device kind,
-and a request started from Sable never showed up here.
+### Verifying this device
+
+Emoji verification is useless here: Sable and Voyage cancel the plugin's
+legacy SAS flow, Element and Nheko no longer offer password login. Cross-sign
+with the recovery key or the secret storage passphrase instead, through the
+secure store so it stays out of the input history:
+
+    /secure set ssss <recovery key or passphrase>
+    /crosssign ${sec.data.ssss}
+    /secure del ssss
+
+Sable and Voyage then show the device as verified.
 
 ## Config
 
 - `matrix.conf` is tracked. The password lives in the secure store as `mxpass`
   and the file only refers to it, with `${sec.data.mxpass}`. Weechat asks for
   the passphrase of the store at startup.
-- `python/autoload/weechat-matrix.py` is a wrapper around the installed plugin,
-  not a symlink to it. The plugin is unmaintained, so the wrapper carries two
-  fixes: a foreign transaction id no longer stops the sync loop, and
-  `matrix.conf` is saved when the script unloads. The installed file is read
-  at every start, so a package update needs no change here.
-- Weechat runs each Python script in its own interpreter, so the fixes cannot
-  live in a separate script. A second script that imports `nio` also breaks
-  the import of the plugin.
+- `python/autoload/weechat-matrix.py` is a copy of
+  https://codeberg.org/bachoseven/matrix-weechat, a wrapper that runs the
+  installed, unmaintained plugin and patches it. Copy it, never symlink it:
+  Weechat runs each Python script in its own interpreter, so the patches have
+  to live in the same file as the plugin. The installed plugin is read at
+  every start, so a package update needs no change here.
+- The wrapper fixes messages from other clients being dropped, history on
+  tuwunel, Element key imports, and saves `matrix.conf` on quit.
+- `plugins.var.python.matrix.trust_unverified` is on, in the untracked
+  `plugins.conf`: room keys always go to unverified devices, so a new device
+  of a contact never holds a message back. Off, resend or `/send-anyways`.
+- Never `/python reload` it: nio does not survive a second interpreter and
+  the plugin stays gone until a restart. Restart `mx` instead.
+- `logger.file.auto_log` is off, no plaintext logs. Older ones in `logs/` are
+  not deleted by that.
 - The `mx` alias drops the `libenchant-WARNING` lines printed at startup. They
   come from the spell plugin looking for backends that are not installed.
