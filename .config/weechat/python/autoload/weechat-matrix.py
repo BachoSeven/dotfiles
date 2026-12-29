@@ -114,10 +114,31 @@ def matrix_unload_cb():
 # for one of its own UUIDs: a foreign or non-UUID id (seen with tuwunel)
 # raised in the sync callback and stopped the sync loop, and messages sent
 # from this account's other clients were silently dropped. Keep an id only if
-# it matches a message this client sent.
+# this client generated it: nio uses the request id as the transaction id,
+# so remember every request id. Checking the pending queues instead is not
+# enough, since the send response usually empties them before the sync echo
+# arrives, which then printed the message a second time.
+from collections import deque
 from uuid import UUID
 
 from matrix.buffer import RoomBuffer
+from nio.client.http_client import HttpClient
+
+_OWN_IDS = set()
+_OWN_IDS_ORDER = deque()
+_http_send = HttpClient._send
+
+
+def _patched_http_send(self, request, request_info, uuid=None):
+    ret_uuid, data = _http_send(self, request, request_info, uuid)
+    _OWN_IDS.add(ret_uuid)
+    _OWN_IDS_ORDER.append(ret_uuid)
+    if len(_OWN_IDS_ORDER) > 5000:
+        _OWN_IDS.discard(_OWN_IDS_ORDER.popleft())
+    return ret_uuid, data
+
+
+HttpClient._send = _patched_http_send
 
 _handle_timeline_event = RoomBuffer.handle_timeline_event
 
@@ -128,7 +149,8 @@ def _own_transaction(room_buffer, transaction_id):
                 else UUID(str(transaction_id)))
     except (ValueError, TypeError):
         return False
-    return (uuid in room_buffer.sent_messages_queue
+    return (uuid in _OWN_IDS
+            or uuid in room_buffer.sent_messages_queue
             or uuid in room_buffer.printed_before_ack_queue)
 
 
