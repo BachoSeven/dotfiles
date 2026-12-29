@@ -113,8 +113,13 @@ MatrixServer.handle_backlog_response = _fixed_handle_backlog_response
 
 # Sending fails with OlmTrustError when the room contains unverified
 # devices, and interactive verification is not an option with some
-# clients. Retry the send ignoring unverified devices instead of
-# dropping the message, with a notice in the room.
+# clients. Always share room keys ignoring unverified devices instead of
+# dropping the message. This must be forced at share time, not only on a
+# synchronous retry: when a device has no Olm session yet, the first
+# share attempt raises EncryptionError, the plugin claims keys and
+# queues the message, and the later KeysClaim response re-shares using
+# the stored ignore flag (False on the first pass), which clears the
+# queue with "Untrusted devices found in room".
 from nio.exceptions import OlmTrustError
 
 _room_send_message = MatrixServer.room_send_message
@@ -127,7 +132,7 @@ def _room_send_message_trust(
     try:
         return _room_send_message(
             self, room_buffer, formatted, msgtype,
-            ignore_unverified_devices, in_reply_to_event_id,
+            True, in_reply_to_event_id,
         )
     except OlmTrustError:
         room_buffer.error(
@@ -139,6 +144,20 @@ def _room_send_message_trust(
 
 
 MatrixServer.room_send_message = _room_send_message_trust
+
+_share_group_session = MatrixServer.share_group_session
+
+
+def _share_group_session_trust(
+    self, room_id, ignore_missing_sessions=False,
+    ignore_unverified_devices=False,
+):
+    return _share_group_session(
+        self, room_id, ignore_missing_sessions, True,
+    )
+
+
+MatrixServer.share_group_session = _share_group_session_trust
 
 # Imported keys and late room keys never re-decrypt lines already printed:
 # the plugin only decrypts events as they arrive. Decrypt the stored
