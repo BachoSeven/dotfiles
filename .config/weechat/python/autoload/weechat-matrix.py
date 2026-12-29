@@ -22,15 +22,17 @@ import weechat
 
 
 def _find_plugin():
+    # No WeeChat API call works before the plugin registers the script, so
+    # only look at the environment and the file system here.
     here = os.path.realpath(__file__) if "__file__" in globals() else ""
-    data = weechat.info_get("weechat_data_dir", "")
-    share = weechat.info_get("weechat_sharedir", "")
+    data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser(
+        "~/.local/share")
     candidates = [
         os.environ.get("WEECHAT_MATRIX_PLUGIN", ""),
-        os.path.join(share, "python", "weechat-matrix.py") if share else "",
         "/usr/share/weechat/python/weechat-matrix.py",
         "/usr/local/share/weechat/python/weechat-matrix.py",
-        os.path.join(data, "python", "matrix.py") if data else "",
+        os.path.join(data, "weechat", "python", "matrix.py"),
+        os.path.expanduser("~/.weechat/python/matrix.py"),
     ]
     for path in candidates:
         if path and os.path.isfile(path) and os.path.realpath(path) != here:
@@ -566,8 +568,8 @@ W.hook_command(
     "Fetches the self-signing key from secret storage, signs this device "
     "and uploads the signature, so other clients see it as verified. Run it "
     "in a matrix buffer.\n\n"
-    "Typed secrets stay in the input history until WeeChat quits. To avoid "
-    "that, store it first and pass a reference:\n"
+    "A typed secret is masked and kept out of the input history. To keep "
+    "it out of the input line entirely, store it first:\n"
     "  /secure set ssss <recovery key>\n"
     "  /crosssign ${sec.data.ssss}\n"
     "  /secure del ssss",
@@ -575,6 +577,22 @@ W.hook_command(
     "_crosssign_cb",
     "",
 )
+
+# Mask a typed secret in the input line and keep it out of the history.
+_CROSSSIGN_INPUT = re.compile(r"^(/crosssign\s+)(\S.*)$")
+
+
+def _hide_crosssign_cb(data, modifier, modifier_data, string):
+    match = _CROSSSIGN_INPUT.match(string)
+    if not match or _SEC_REF.match(match.group(2).strip()):
+        return string
+    if modifier == "history_add":
+        return match.group(1).rstrip()
+    return match.group(1) + "*" * len(match.group(2))
+
+
+W.hook_modifier("input_text_display", "_hide_crosssign_cb", "")
+W.hook_modifier("history_add", "_hide_crosssign_cb", "")
 
 _handle_response = MatrixServer.handle_response
 
